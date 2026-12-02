@@ -47,7 +47,9 @@ def test_index_and_security_headers(app_env: tuple) -> None:
     assert "Signals are AI-generated and are not financial advice." in response.text
     assert "script-src 'self' https://unpkg.com" in response.headers["content-security-policy"]
     assert response.headers["x-content-type-options"] == "nosniff"
-    assert client.get("/static/js/app.js").status_code == 200
+    script = client.get("/static/js/app.js")
+    assert script.status_code == 200
+    assert script.headers["cache-control"] == "no-cache"  # updates are never shadowed
 
 
 def test_health_and_meta(app_env: tuple) -> None:
@@ -117,13 +119,12 @@ def test_strategies_list_and_reload(app_env: tuple) -> None:
     client = app_env[0]
     body = client.get("/api/strategies").json()
     names = {s["name"] for s in body["strategies"]}
-    assert len(names) == 13
-    assert {"ema_crossover", "rsi_ema_combo"} <= names
+    assert names == {"rsi_extremes", "atr_breakout", "supertrend"}
     assert body["vision_available"] is True
     trend = client.get("/api/strategies", params={"category": "trend"}).json()["strategies"]
     assert {s["category"] for s in trend} == {"trend"}
     assert client.get("/api/strategies", params={"category": "astrology"}).status_code == 400
-    assert client.post("/api/strategies/reload").json()["total"] == 13
+    assert client.post("/api/strategies/reload").json()["total"] == 3
 
 
 def test_analysis_streams_to_websocket(app_env: tuple) -> None:
@@ -136,9 +137,9 @@ def test_analysis_streams_to_websocket(app_env: tuple) -> None:
             json={
                 "instrument": "EUR/USD",
                 "selections": {
-                    "1m": ["ema_crossover"],
-                    "5m": ["macd_momentum", "nope"],
-                    "15m": ["rsi_ema_combo"],
+                    "1m": ["supertrend"],
+                    "5m": ["rsi_extremes", "nope"],
+                    "15m": ["atr_breakout"],
                 },
                 "client_id": hello["client_id"],
             },
@@ -149,7 +150,7 @@ def test_analysis_streams_to_websocket(app_env: tuple) -> None:
     assert result["instrument"] == "EUR_USD"
     assert set(result["timeframes"]) == {"1m", "5m", "15m"}
     statuses = {s["strategy"]: s["status"] for s in result["timeframes"]["5m"]["strategies"]}
-    assert statuses == {"macd_momentum": "ok", "nope": "error"}
+    assert statuses == {"rsi_extremes": "ok", "nope": "error"}
     assert result["usage"]["decisions"] == 3
     kinds = [e["type"] for e in events]
     assert kinds.count("strategy_result") == 4
@@ -162,7 +163,7 @@ def test_analysis_validation(app_env: tuple) -> None:
     client = app_env[0]
     assert client.post("/api/analysis", json={"selections": {}}).status_code == 422
     response = client.post(
-        "/api/analysis", json={"instrument": "XXX_YYY", "selections": {"5m": ["ema_crossover"]}}
+        "/api/analysis", json={"instrument": "XXX_YYY", "selections": {"5m": ["supertrend"]}}
     )
     assert response.status_code == 404
 
@@ -314,7 +315,7 @@ def test_llm_model_picker(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_backtest_endpoint(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     client, services, _provider, _ = app_env
-    # a short period keeps the candle-by-candle replay of the 12 built-ins quick
+    # a short period keeps the candle-by-candle replay quick
     services.backtester.config = BacktestConfig(
         days=0.06, min_signals=4, llm_top_n=1, llm_samples=2
     )
@@ -337,7 +338,7 @@ def test_backtest_endpoint(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> N
     }
     one_minute = result["timeframes"]["1m"]
     assert one_minute["candles"] == 86
-    assert len(one_minute["strategies"]) == 13  # 12 built-ins + the repo's rule
+    assert len(one_minute["strategies"]) == 3  # the 3 built-ins
     assert result["timeframes"]["15m"]["error"].startswith("Not enough candles")
     checked = [s for s in one_minute["strategies"] if s["llm_check"]]
     assert len(checked) == 1
@@ -365,6 +366,35 @@ def test_backtest_endpoint(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(services, "run_backtest", busy)
     assert client.post("/api/backtest", json={"instrument": "EUR_USD"}).status_code == 409
+
+
+def test_scorecard_endpoint(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, services, _, _ = app_env
+    # a short history keeps the replay quick: 5m / 15m then report "no history"
+    services.backtester.config = BacktestConfig(days=0.06, min_signals=4)
+    services.backtester.executor_factory = lambda: ThreadPoolExecutor(max_workers=4)
+    response = client.post("/api/scorecard", json={"instrument": "EUR_USD"})
+    assert response.status_code == 200
+    card = response.json()
+    assert card["history_rebuilt"] is True
+    one = card["timeframes"]["1m"]
+    assert one["error"] is None
+    assert one["horizon_candles"] == 15
+    assert one["voting"] == 3
+    assert len(one["forecast"]["points"]) == 16
+    assert card["timeframes"]["15m"]["error"] == "No strategy history for this timeframe."
+    assert len(card["indicators"]) == 3
+    assert card["overall"] is not None
+    assert (
+        client.post("/api/scorecard", json={"instrument": "EUR_USD"}).json()["history_rebuilt"]
+        is False
+    )
+
+    async def busy(*args: object, **kwargs: object) -> None:
+        raise BacktestBusyError("A backtest or replay is running")
+
+    monkeypatch.setattr(services, "scorecard", busy)
+    assert client.post("/api/scorecard", json={"instrument": "EUR_USD"}).status_code == 409
 
 
 def test_backtest_replay_endpoint(app_env: tuple, monkeypatch: pytest.MonkeyPatch) -> None:

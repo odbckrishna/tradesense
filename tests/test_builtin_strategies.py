@@ -23,21 +23,8 @@ def registry() -> StrategyRegistry:
     return reg
 
 
-def test_twelve_builtins_registered() -> None:
-    assert BUILTINS == [
-        "adx_trend",
-        "atr_breakout",
-        "bollinger_squeeze",
-        "ema_crossover",
-        "ichimoku",
-        "macd_momentum",
-        "pivot_points",
-        "rsi_divergence",
-        "rsi_extremes",
-        "stochastic_crossover",
-        "supertrend",
-        "vwap_bounce",
-    ]
+def test_builtins_registered() -> None:
+    assert BUILTINS == ["atr_breakout", "rsi_extremes", "supertrend"]
 
 
 @pytest.mark.parametrize("timeframe", TIMEFRAMES)
@@ -86,18 +73,18 @@ async def test_insufficient_data_is_reported_not_raised(
 
 
 async def test_params_drive_required_candles(registry: StrategyRegistry) -> None:
-    ema = registry.get("ema_crossover")
+    rsi = registry.get("rsi_extremes")
     df = make_candles(150, "15m")
-    # 15m override is fast=50, slow=200 -> needs 220 candles
-    features = await ema.compute(df, registry.params_for("ema_crossover", "15m"), "15m")
+    # RSI needs period * 3 + 1 candles: period 50 -> 151
+    features = await rsi.compute(df, {"period": 50}, "15m")
     assert features.status == "insufficient_data"
-    assert features.candles_required == 220
-    ok = await ema.compute(df, registry.params_for("ema_crossover", "5m"), "5m")
+    assert features.candles_required == 151
+    ok = await rsi.compute(df, registry.params_for("rsi_extremes", "15m"), "15m")
     assert ok.status == "ok"
-    assert ok.params["fast"] == 9
+    assert ok.params["period"] == 14
 
 
-@pytest.mark.parametrize("name", ["ema_crossover", "supertrend", "adx_trend", "ichimoku"])
+@pytest.mark.parametrize("name", ["supertrend"])
 @pytest.mark.parametrize(("direction", "expected"), [("up", "BUY"), ("down", "SELL")])
 async def test_trend_strategies_follow_clear_trends(
     registry: StrategyRegistry, name: str, direction: str, expected: str
@@ -110,12 +97,12 @@ async def test_trend_strategies_follow_clear_trends(
 async def test_invalid_parameters_raise_strategy_error(registry: StrategyRegistry) -> None:
     from tradesense.strategies.base import StrategyError
 
-    with pytest.raises(StrategyError, match="fast"):
-        await registry.get("ema_crossover").compute(
-            make_candles(200), {"fast": 30, "slow": 10}, "5m"
+    with pytest.raises(StrategyError, match="oversold"):
+        await registry.get("rsi_extremes").compute(
+            make_candles(200), {"overbought": 20.0, "oversold": 80.0}, "5m"
         )
 
 
 async def test_events_mention_candle_offsets(registry: StrategyRegistry) -> None:
-    features = await registry.get("macd_momentum").compute(make_candles(299, seed=5), {}, "1m")
+    features = await registry.get("supertrend").compute(make_candles(299, seed=5), {}, "1m")
     assert any("candle" in event for event in features.events)

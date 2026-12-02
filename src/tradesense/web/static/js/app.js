@@ -22,10 +22,11 @@
     "XAU_USD", "XAG_USD", "US30_USD", "SPX500_USD", "NAS100_USD", "DE30_EUR", "UK100_GBP",
   ];
   const DEFAULT_SELECTIONS = {
-    "1m": ["ema_crossover", "rsi_extremes"],
-    "5m": ["ema_crossover", "macd_momentum", "rsi_ema_combo"],
-    "15m": ["ichimoku", "rsi_ema_combo"],
+    "1m": ["rsi_extremes", "atr_breakout", "supertrend"],
+    "5m": ["rsi_extremes", "atr_breakout", "supertrend"],
+    "15m": ["rsi_extremes", "atr_breakout", "supertrend"],
   };
+  const CATEGORIES_ORDER = ["trend", "momentum", "mean_reversion", "volatility", "levels", "pattern"];
   const STORAGE_KEY = "tradesense.ui.v1";
   const MODEL_GROUPS = { local: "Local", cloud: "Cloud / frontier" };
 
@@ -56,6 +57,8 @@
     llmStatus: null,
     llmModels: null, // /api/llm/models: selectable models per role
     backtest: { running: false, result: null, sort: {} },
+    reconOverlay: null, // {timeframe, instrument, recon}: forecast lines + confluence on the chart
+    scorecard: { running: false, result: null, tf: "1m" },
     // Strategy replay on the main chart; `seq` discards responses that were superseded.
     replay: { active: false, loading: false, strategy: null, trace: null, entryIndex: -1, seq: 0,
       indexByTime: new Map(), entryByTime: new Map() },
@@ -356,7 +359,42 @@
         priceScaleId: "signals", lastValueVisible: false, priceLineVisible: false,
       });
       this.api.priceScale("signals").applyOptions({ scaleMargins: { top: 0.94, bottom: 0 }, visible: false });
+      // Recon overlay: strategy confluence (BUY - SELL share) and the next-15-minute forecast.
+      this.confluence = this.api.addSeries(LC.HistogramSeries, {
+        priceScaleId: "confluence", lastValueVisible: false, priceLineVisible: false, base: 0,
+      });
+      this.api.priceScale("confluence").applyOptions({ scaleMargins: { top: 0.8, bottom: 0.02 }, visible: false });
+      const band = { lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false };
+      this.forecast = {
+        p10: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.55)", lineWidth: 1, lineStyle: 1 }),
+        p25: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.85)", lineWidth: 1, lineStyle: 2 }),
+        p50: this.api.addSeries(LC.LineSeries, { ...band, color: "#a78bfa", lineWidth: 2 }),
+        p75: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.85)", lineWidth: 1, lineStyle: 2 }),
+        p90: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.55)", lineWidth: 1, lineStyle: 1 }),
+      };
       this.api.subscribeCrosshairMove((param) => this.onCrosshair(param));
+    },
+
+    reconFor() {
+      // the overlay is drawn only on its own timeframe and instrument, never during a replay
+      const overlay = state.reconOverlay;
+      if (!overlay || state.replay.active || overlay.timeframe !== this.tf
+          || overlay.instrument !== state.instrument) return null;
+      return overlay.recon;
+    },
+
+    renderRecon() {
+      if (!this.api) return;
+      const recon = this.reconFor();
+      const points = recon && recon.forecast ? recon.forecast.points : [];
+      for (const [key, series] of Object.entries(this.forecast)) {
+        series.setData(points.map((p) => ({ time: p.time, value: p[key] })));
+      }
+      this.confluence.setData(recon ? recon.series.filter((p) => p.net !== null).map((p) => ({
+        time: p.time, value: p.net,
+        color: p.net > 0 ? "rgba(22,163,74,0.6)" : p.net < 0 ? "rgba(220,38,38,0.6)" : "rgba(234,179,8,0.4)",
+      })) : []);
+      $("#recon-bar").hidden = !recon;
     },
 
     message(text) {
@@ -399,13 +437,15 @@
       this.series.applyOptions({ priceFormat: this.precision() });
       this.series.setData(this.data.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
       const trace = state.replay.active ? state.replay.trace : null;
-      this.volume.setData(trace ? [] : this.data.map((c) => ({
+      const bandTaken = trace || this.reconFor(); // the bottom band shows one thing at a time
+      this.volume.setData(bandTaken ? [] : this.data.map((c) => ({
         time: c.time, value: c.volume,
         color: c.close >= c.open ? "rgba(22,163,74,0.35)" : "rgba(220,38,38,0.35)",
       })));
       this.signals.setData(trace ? signalStrip(trace) : []);
       this.renderEmas();
       this.renderMarkers();
+      this.renderRecon();
     },
 
     showTrace(trace) {
@@ -796,6 +836,9 @@
         break;
       case "backtest_progress":
         if (state.backtest.running) onBacktestProgress(message);
+        break;
+      case "scorecard_progress":
+        if (state.scorecard.running) onScorecardProgress(message);
         break;
       case "auto_refresh_status":
         state.nextRuns = message.next_runs || {};
@@ -1292,7 +1335,8 @@
 
   // Progress-bar share of each backtest stage (replaying built-ins dominates).
   const BT_STAGES = {
-    candles: [0, 5], replay: [5, 70], templates: [70, 78], llm_rules: [78, 88], llm_check: [88, 99], done: [100, 100],
+    candles: [0, 5], replay: [5, 70], templates: [70, 76], recon: [76, 80], llm_rules: [80, 89],
+    llm_check: [89, 99], done: [100, 100],
   };
   const ORIGIN_LABELS = { builtin: "Built-in", rule: "Rule", template: "Template", llm: "LLM" };
 
@@ -1372,6 +1416,126 @@
       ...result.notes.map((note) => h("span", { class: "small muted bt-note" }, note)));
     $("#bt-columns").replaceChildren(...Object.values(result.timeframes).map((tf) => backtestColumn(result, tf)));
     $("#bt-apply").disabled = !Object.values(result.timeframes).some((tf) => tf.best);
+    const recons = Object.values(result.timeframes).filter((tf) => tf.recon);
+    $("#bt-recon-panel").hidden = !recons.length;
+    $("#bt-recon").replaceChildren(...recons.map((tf) => reconColumn(result, tf)));
+  }
+
+  // ------------------------------------------------------------------ recon
+
+  const signedPct = (x) => (x === null || x === undefined ? "–" : `${x > 0 ? "+" : ""}${Math.round(x * 100)}%`);
+
+  function confluenceLine(now) {
+    const sideways = now.active - now.buys - now.sells;
+    return h("span", {},
+      h("b", { class: "hit-good" }, `${now.buys} BUY`), " · ",
+      h("b", { class: "hit-bad" }, `${now.sells} SELL`), ` · ${sideways} sideways of ${now.active}`,
+      " (net ", h("b", { class: now.net > 0 ? "hit-good" : now.net < 0 ? "hit-bad" : "" }, signedPct(now.net)), ")");
+  }
+
+  function forecastLine(f) {
+    if (!f) return h("p", { class: "placeholder" }, "No forecast: not enough history.");
+    const pipsOf = (x) => (x === null || x === undefined ? "–" : `${x > 0 ? "+" : ""}${x.toFixed(1)}`);
+    return h("div", { class: "recon-forecast" },
+      h("span", {},
+        `Next ${f.horizon_minutes} min: `,
+        h("b", { class: "hit-good" }, `↑ ${pct(f.up_probability)}`), " · ",
+        h("b", { class: "hit-bad" }, `↓ ${pct(f.down_probability)}`),
+        ` · median ${pipsOf(f.median_move_pips)} pips (10–90%: ${pipsOf(f.p10_move_pips)} … ${pipsOf(f.p90_move_pips)})`),
+      h("span", { class: "small muted" },
+        `from the ${f.analogs} past moments whose strategy votes looked most like now`
+        + (f.similarity !== null ? ` (similarity ${f.similarity.toFixed(2)})` : "")
+        + ` · as of ${fmtTime(f.as_of * 1000)}`));
+  }
+
+  function reconColumn(result, tf) {
+    const recon = tf.recon;
+    const show = h("button", { type: "button", class: "btn btn-small" }, "Show on chart");
+    show.addEventListener("click", () => showReconOnChart(result, tf.timeframe));
+    const now = recon.now;
+    const voters = [
+      now.buying.length ? `BUY: ${now.buying.join(", ")}` : null,
+      now.selling.length ? `SELL: ${now.selling.join(", ")}` : null,
+    ].filter(Boolean).join("\n");
+    const buckets = h("table", { class: "results bt-table" },
+      h("thead", {}, h("tr", {},
+        h("th", {}, "Confluence"), h("th", { class: "num" }, "Candles"),
+        h("th", { class: "num", title: `Price higher by more than the spread ${recon.horizon_minutes} min later` }, "↑ next"),
+        h("th", { class: "num" }, "↓ next"),
+        h("th", { class: "num", title: "Moved the way the majority voted" }, "Majority right"),
+        h("th", { class: "num" }, "Avg pips"))),
+      h("tbody", {}, recon.buckets.map((b) => h("tr", { class: b.candles ? null : "bt-unranked" },
+        h("td", { title: `net ${signedPct(b.low)} to ${signedPct(b.high)}` }, b.label),
+        h("td", { class: "num" }, String(b.candles)),
+        hitCell(b.up_rate), hitCell(b.down_rate), hitCell(b.hit_rate),
+        h("td", { class: "num" }, pips(b.avg_move_pips))))));
+    const combos = recon.combos.length ? h("table", { class: "results bt-table" },
+      h("thead", {}, h("tr", {},
+        h("th", {}, "Agreeing strategies"), h("th", { class: "num" }, "Day 1"), h("th", { class: "num" }, "Day 2"),
+        h("th", { class: "num" }, "Signals"), h("th", {}, "Now"))),
+      h("tbody", {}, recon.combos.map((c) => h("tr", { title: c.strategies.join(" + ") },
+        h("td", {}, c.display_names.join(" + ")),
+        hitCell(c.train ? c.train.hit_rate : null), hitCell(c.validation ? c.validation.hit_rate : null),
+        h("td", { class: "num" }, String(c.stats.signals)),
+        h("td", {}, c.active_now ? signalBadge(c.active_now) : "–")))))
+      : h("p", { class: "placeholder" }, "No combination agreed often enough on both days.");
+    const stats = recon.confluence_stats;
+    return h("div", { class: "bt-column" },
+      h("div", { class: "panel column-head" },
+        h("div", { class: "column-title" },
+          h("h2", {}, TF_LABELS[tf.timeframe] || tf.timeframe),
+          h("span", { class: "count" }, `${recon.strategies} strategies voting`)),
+        h("span", { class: "small", title: voters }, "Now: ", confluenceLine(now)),
+        forecastLine(recon.forecast),
+        h("div", {}, show)),
+      h("p", { class: "bt-section-title" }, `Confluence vs the next ${recon.horizon_minutes} min`),
+      h("div", { class: "table-wrap panel" }, buckets),
+      h("p", { class: "small muted" },
+        `Following the majority every candle: ${pct(stats.hit_rate)} of ${stats.signals} calls right.`),
+      h("p", { class: "bt-section-title" }, "Best agreeing combinations"),
+      h("div", { class: "table-wrap panel" }, combos),
+      ...recon.notes.map((note) => h("p", { class: "small muted" }, note)));
+  }
+
+  function showReconOnChart(result, timeframe) {
+    const recon = result.timeframes[timeframe] && result.timeframes[timeframe].recon;
+    if (!recon) return;
+    state.reconOverlay = { timeframe, recon, instrument: result.instrument };
+    if (result.instrument !== state.instrument) {
+      $("#instrument").value = result.instrument;
+      commitInstrument();
+    }
+    if (state.replay.active) exitReplay();
+    showTab("dashboard");
+    setChartTf(timeframe);
+    renderReconBar();
+    chart.load();
+    $(".chart-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function hideRecon() {
+    state.reconOverlay = null;
+    chart.render();
+  }
+
+  function renderReconBar() {
+    const overlay = state.reconOverlay;
+    if (!overlay) return;
+    const { recon } = overlay;
+    const f = recon.forecast;
+    const parts = [
+      h("b", {}, `Recon · ${TF_LABELS[overlay.timeframe] || overlay.timeframe}`),
+      h("span", {}, "Strategies now: ", confluenceLine(recon.now)),
+    ];
+    if (f) {
+      parts.push(h("span", {}, `Next ${f.horizon_minutes} min: `,
+        h("b", { class: "hit-good" }, `↑ ${pct(f.up_probability)}`), " / ",
+        h("b", { class: "hit-bad" }, `↓ ${pct(f.down_probability)}`), ` · as of ${fmtTime(f.as_of * 1000)}`));
+    }
+    parts.push(h("span", { class: "small muted" },
+      `Purple lines: 10 / 25 / 50 / 75 / 90% of where price went after the ${f ? f.analogs : 0} most similar `
+      + "vote patterns. Bottom bars: strategy confluence (green = more BUY votes, red = more SELL)."));
+    $("#recon-summary").replaceChildren(...parts);
   }
 
   function backtestColumn(result, tf) {
@@ -1520,6 +1684,208 @@
     if (state.autoRefresh) scheduleAutoRefreshUpdate();
     showTab("dashboard");
     toast(applied.length ? `Top strategies selected for ${applied.join(", ")}.` : "No ranked strategies to apply.", applied.length ? "ok" : "warn");
+  }
+
+  // ------------------------------------------------------------------ scorecard
+
+  // A second chart, only for the scorecard: recent candles, the forecast fan and long lines.
+  const scChart = {
+    api: null,
+    candles: null,
+    fan: null,
+    lines: [],
+
+    init() {
+      if (this.api || !window.LightweightCharts) return;
+      const LC = window.LightweightCharts;
+      const styles = getComputedStyle(document.documentElement);
+      const css = (name) => styles.getPropertyValue(name).trim();
+      this.api = LC.createChart($("#sc-chart"), {
+        autoSize: true,
+        layout: { background: { type: LC.ColorType.Solid, color: css("--panel") }, textColor: css("--muted"),
+          fontFamily: css("--font"), attributionLogo: true },
+        grid: { vertLines: { color: css("--grid") }, horzLines: { color: css("--grid") } },
+        rightPriceScale: { borderColor: css("--border") },
+        timeScale: { borderColor: css("--border"), timeVisible: true, secondsVisible: false, rightOffset: 6 },
+        crosshair: { mode: LC.CrosshairMode.Normal },
+      });
+      const buy = css("--buy");
+      const sell = css("--sell");
+      this.candles = this.api.addSeries(LC.CandlestickSeries, {
+        upColor: buy, downColor: sell, borderVisible: false, wickUpColor: buy, wickDownColor: sell,
+      });
+      const band = { lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false };
+      this.fan = {
+        p10: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.55)", lineWidth: 1, lineStyle: 1 }),
+        p25: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.85)", lineWidth: 1, lineStyle: 2 }),
+        p50: this.api.addSeries(LC.LineSeries, { ...band, color: "#a78bfa", lineWidth: 3 }),
+        p75: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.85)", lineWidth: 1, lineStyle: 2 }),
+        p90: this.api.addSeries(LC.LineSeries, { ...band, color: "rgba(167,139,250,0.55)", lineWidth: 1, lineStyle: 1 }),
+      };
+    },
+
+    show(card) {
+      this.init();
+      if (!this.api) return;
+      const message = $("#sc-chart-message");
+      for (const line of this.lines) this.candles.removePriceLine(line);
+      this.lines = [];
+      if (!card || card.error || !card.candles.length) {
+        this.candles.setData([]);
+        Object.values(this.fan).forEach((s) => s.setData([]));
+        message.textContent = card && card.error ? card.error : "Run the scorecard to draw the forecast.";
+        message.hidden = false;
+        return;
+      }
+      message.hidden = true;
+      const decimals = priceDecimals(card.close);
+      this.candles.applyOptions({ priceFormat: { type: "price", precision: decimals, minMove: 10 ** -decimals } });
+      this.candles.setData(card.candles.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
+      const points = card.forecast ? card.forecast.points : [];
+      for (const [key, series] of Object.entries(this.fan)) {
+        series.setData(points.map((p) => ({ time: p.time, value: p[key] })));
+      }
+      // long horizontal lines across the whole chart, labelled on the price axis
+      const last = points[points.length - 1];
+      const level = (price, title, color, lineStyle = 0, lineWidth = 1) => this.lines.push(
+        this.candles.createPriceLine({ price, title, color, lineStyle, lineWidth, axisLabelVisible: true }));
+      level(card.close, "Now", "#8796a8", 2);
+      if (last) {
+        const minutes = card.forecast.horizon_minutes;
+        level(last.p50, `Expected +${minutes}m`, "#a78bfa", 0, 2);
+        level(last.p90, `Upside 90% +${minutes}m`, "#22c55e", 2);
+        level(last.p10, `Downside 10% +${minutes}m`, "#ef4444", 2);
+      }
+      const n = card.candles.length + points.length;
+      this.api.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 110), to: n + 2 });
+    },
+  };
+
+  const oddsCells = (odds) => [hitCell(odds.up), hitCell(odds.down),
+    h("td", { class: "num muted" }, pct(odds.flat))];
+
+  function setScorecardRunning(running) {
+    state.scorecard.running = running;
+    const button = $("#sc-run");
+    button.disabled = running;
+    $(".spinner", button).hidden = !running;
+    $("#sc-progress").hidden = !running;
+    if (running) {
+      $("#sc-progress-bar").style.width = "0%";
+      $("#sc-progress-label").textContent = "Starting…";
+    }
+  }
+
+  function onScorecardProgress(message) {
+    const share = message.total ? message.done / message.total : 1;
+    const span = { history: [0, 10], replay: [10, 90], votes: [90, 98], done: [100, 100] }[message.stage] || [0, 100];
+    $("#sc-progress-bar").style.width = `${Math.round(span[0] + (span[1] - span[0]) * share)}%`;
+    const count = message.total > 1 ? ` (${message.done}/${message.total})` : "";
+    $("#sc-progress-label").textContent = `${message.message}${count}`;
+  }
+
+  async function runScorecard() {
+    if (state.scorecard.running) return;
+    commitInstrument();
+    showTab("scorecard");
+    setScorecardRunning(true);
+    try {
+      const card = await api("/api/scorecard", {
+        method: "POST", body: { instrument: state.instrument, client_id: state.clientId },
+      });
+      renderScorecard(card);
+      $("#sc-progress-label").textContent = `Ready in ${(card.duration_ms / 1000).toFixed(1)} s`
+        + (card.history_rebuilt ? " (replayed the strategy history)." : " (reused the strategy history).");
+    } catch (error) {
+      $("#sc-progress-label").textContent = `Scorecard failed: ${error.message}`;
+      toast(`Scorecard failed: ${error.message}`, "error", 9000);
+    } finally {
+      setScorecardRunning(false);
+    }
+  }
+
+  function renderScorecard(card) {
+    state.scorecard.result = card;
+    $("#sc-title").textContent = `Scorecard · ${card.instrument} · next ${card.horizon_minutes} minutes`;
+    $("#sc-asof").textContent = `as of ${fmtTime(card.generated_at)}`;
+    const v = card.overall;
+    const hero = $("#sc-hero");
+    if (!v) {
+      hero.replaceChildren(h("p", { class: "placeholder" }, "Not enough history for odds."));
+    } else {
+      const tile = (label, value, kind) => h("div", { class: `sc-tile sc-${kind}` },
+        h("span", { class: "sc-tile-label" }, label), h("span", { class: "sc-tile-value" }, pct(value)));
+      const segment = (cls, value) => {
+        const el = h("span", { class: cls });
+        el.style.width = `${Math.max(0, value * 100)}%`; // CSSOM: inline style attributes are blocked by CSP
+        return el;
+      };
+      const bar = h("div", { class: "sc-bar", title: "BUY / SIDEWAYS / SELL" },
+        segment("sc-bar-buy", v.buy), segment("sc-bar-flat", v.sideways), segment("sc-bar-sell", v.sell));
+      const leanText = v.lean === "NONE" ? "No clear lean" : `${v.strength === "strong" ? "" : "Lean "}${v.lean}`;
+      hero.replaceChildren(
+        h("div", { class: "sc-tiles" },
+          tile("BUY", v.buy, "buy"), tile("SIDEWAYS", v.sideways, "flat"), tile("SELL", v.sell, "sell")),
+        bar,
+        h("p", { class: "sc-verdict" },
+          v.lean === "NONE" ? h("b", {}, leanText) : [
+            v.strength === "strong" ? null : h("b", {}, "Lean"), signalBadge(v.lean, true)],
+          " ", v.summary.replace(/^[^:]+: /, "")),
+        ...card.notes.map((note) => h("p", { class: "small muted" }, note)));
+    }
+
+    const rows = Object.values(card.timeframes).map((tf) => {
+      if (tf.error) {
+        return h("tr", {}, h("td", {}, TF_LABELS[tf.timeframe] || tf.timeframe),
+          h("td", { colspan: 11, class: "muted" }, tf.error));
+      }
+      return h("tr", {},
+        h("td", {}, h("b", {}, TF_LABELS[tf.timeframe] || tf.timeframe)),
+        h("td", { class: "num" }, h("span", { class: "hit-good" }, String(tf.buys)), " / ",
+          h("span", { class: "hit-bad" }, String(tf.sells)), ` / ${tf.sideways}`),
+        ...oddsCells(tf.pattern),
+        h("td", { class: "num muted", title: "Similar past moments behind the pattern match" }, String(tf.pattern.n)),
+        ...oddsCells(tf.indicators),
+        ...oddsCells(tf.combined));
+    });
+    const group = (label, span) => h("th", { colspan: span, class: "sc-group" }, label);
+    $("#sc-breakdown").replaceChildren(h("table", { class: "results bt-table" },
+      h("thead", {},
+        h("tr", {}, h("th", {}), h("th", {}), group("Pattern match", 4), group("Indicator average", 3),
+          group("Combined", 3)),
+        h("tr", {}, h("th", {}, "Timeframe"), h("th", { class: "num" }, "Votes B / S / side"),
+          ...["↑", "↓", "~", "Moments", "↑", "↓", "~", "↑", "↓", "~"].map((label) => h("th", { class: "num" }, label)))),
+      h("tbody", {}, rows)));
+
+    const timeframesShown = Object.keys(card.timeframes);
+    const seen = new Map(); // saved template variants can share a display name
+    card.indicators.forEach((ind) => seen.set(ind.display_name, (seen.get(ind.display_name) || 0) + 1));
+    const indicatorRows = [...card.indicators]
+      .sort((a, b) => (CATEGORIES_ORDER.indexOf(a.category) - CATEGORIES_ORDER.indexOf(b.category))
+        || a.display_name.localeCompare(b.display_name))
+      .map((ind) => h("tr", {},
+        h("td", { title: ind.name }, h("span", { class: "icon" }, ICONS[ind.origin] || ""), ` ${ind.display_name}`,
+          seen.get(ind.display_name) > 1 ? h("span", { class: "small muted" }, ` · ${ind.name}`) : null),
+        h("td", { class: "muted" }, CATEGORY_LABELS[ind.category] || ind.category),
+        ...timeframesShown.map((tf) => indicatorCell(ind.timeframes[tf], card.horizon_minutes))));
+    $("#sc-indicators").replaceChildren(h("table", { class: "results bt-table sc-indicators" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Indicator"), h("th", {}, "Type"),
+        ...timeframesShown.map((tf) => h("th", {}, `${TF_LABELS[tf] || tf}: vote · then ↑ / ↓`)))),
+      h("tbody", {}, indicatorRows)));
+    scChart.show(card.timeframes[state.scorecard.tf]);
+  }
+
+  function indicatorCell(view, minutes) {
+    if (!view || !view.vote) return h("td", { class: "muted" }, "–");
+    const a = view.after;
+    const title = a.up === null ? "No history for this vote"
+      : `After its ${view.vote} votes (${a.n} candles), price ${minutes} min later: `
+        + `up ${pct(a.up)}, down ${pct(a.down)}, inside the spread ${pct(a.flat)}`;
+    const edgeClass = view.edge === null || view.edge === undefined ? ""
+      : view.edge >= 0.05 ? "hit-good" : view.edge <= -0.05 ? "hit-bad" : "";
+    return h("td", { title },
+      signalBadge(view.vote), " ",
+      h("span", { class: `small ${edgeClass}` }, a.up === null ? "no history" : `↑${pct(a.up)} ↓${pct(a.down)}`));
   }
 
   // ------------------------------------------------------------------ library
@@ -1817,6 +2183,16 @@
       else exitReplay();
     });
     $("#replay-exit").addEventListener("click", exitReplay);
+    $("#recon-hide").addEventListener("click", hideRecon);
+    $("#sc-run").addEventListener("click", runScorecard);
+    for (const button of $$("#sc-tf button")) {
+      button.addEventListener("click", () => {
+        state.scorecard.tf = button.dataset.tf;
+        $$("#sc-tf button").forEach((b) => b.classList.toggle("active", b === button));
+        const card = state.scorecard.result;
+        scChart.show(card ? card.timeframes[state.scorecard.tf] : null);
+      });
+    }
     $("#replay-prev").addEventListener("click", () => stepEntry(-1));
     $("#replay-next").addEventListener("click", () => stepEntry(1));
     $("#overlay-ema").checked = state.overlays.ema;

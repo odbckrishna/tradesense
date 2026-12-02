@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from tradesense import __version__
 from tradesense.api.websocket import manager
 from tradesense.backtest.models import BacktestResult
+from tradesense.backtest.scorecard import Scorecard
 from tradesense.backtest.trace import StrategyTrace
 from tradesense.config import RoleName
 from tradesense.data.models import completed
@@ -50,6 +51,11 @@ class ReplayRequest(BaseModel):
     instrument: str = Field(min_length=2, max_length=40)
     timeframe: str = Field(min_length=1, max_length=10)
     strategy: str = Field(min_length=1, max_length=100)
+
+
+class ScorecardRequest(BaseModel):
+    instrument: str = Field(min_length=2, max_length=40)
+    client_id: str | None = Field(default=None, max_length=64)
 
 
 class SaveCandidateRequest(BaseModel):
@@ -195,6 +201,18 @@ async def backtest_replay(body: ReplayRequest, services: ServicesDep) -> Strateg
     """One strategy's last days on one timeframe: candles, entries marked right / wrong
     and its accuracy. Takes a few seconds."""
     return await services.replay_strategy(body.instrument, body.timeframe, body.strategy)
+
+
+@router.post("/scorecard")
+async def scorecard(body: ScorecardRequest, services: ServicesDep) -> Scorecard:
+    """Every indicator's vote now and the BUY / SELL / SIDEWAYS odds for the next 15
+    minutes. About a second after a backtest; otherwise it replays the history first."""
+
+    async def forward(event: dict[str, Any]) -> None:
+        if body.client_id:
+            await manager.send_to(body.client_id, event)
+
+    return await services.scorecard(body.instrument, on_event=forward)
 
 
 @router.post("/backtest/strategies")

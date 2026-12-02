@@ -255,6 +255,11 @@ class BacktestConfig(BaseModel):
     llm_rule_candidates: int = Field(default=3, ge=1, le=5)
     llm_timeout_seconds: float = Field(default=180, gt=0, le=1800)  # per LLM stage
     chunk_bars: int = Field(default=360, ge=50, le=5000)  # replay work unit per process
+    recon_minutes: int = Field(default=15, ge=1, le=240)  # recon forecast horizon
+    recon_analogs: int = Field(default=40, ge=5, le=500)  # similar past moments per forecast
+    recon_combo_size: int = Field(default=3, ge=2, le=3)  # pairs, or pairs and triples
+    recon_top_combos: int = Field(default=8, ge=1, le=30)
+    scorecard_history_hours: float = Field(default=6, gt=0, le=72)  # then replay again
     max_workers: int = Field(default=0, ge=0, le=64)  # 0 = CPU count - 1
 
     @field_validator("horizon_bars")

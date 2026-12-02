@@ -32,9 +32,9 @@ def test_repo_config_loads(settings: Settings) -> None:
         "openrouter",
         "ollama_text",
     ]
-    ema = settings.strategies.for_strategy("ema_crossover")
-    assert ema.params == {"fast": 9, "slow": 21}
-    assert ema.overrides["15m"] == {"fast": 50, "slow": 200}
+    supertrend = settings.strategies.for_strategy("supertrend")
+    assert supertrend.params == {"period": 10, "multiplier": 3.0}
+    assert settings.strategies.for_strategy("rsi_extremes").params["overbought"] == 70
 
 
 def test_oanda_secrets_default_to_practice() -> None:

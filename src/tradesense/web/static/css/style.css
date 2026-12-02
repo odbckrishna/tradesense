@@ -352,6 +352,37 @@ table.results tbody tr:hover { background: var(--panel-2); }
 .link-btn:hover { text-decoration: underline; }
 table.bt-table tr.bt-row-link { cursor: pointer; }
 
+/* ------------------------------------------------------------------ scorecard */
+
+.sc-hero { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.sc-hero p { margin: 0; }
+.sc-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.sc-tile { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; }
+.sc-tile-label { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.sc-tile-value { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.sc-buy { background: var(--buy-bg); border-color: var(--buy); }
+.sc-buy .sc-tile-value { color: #4ade80; }
+.sc-sell { background: var(--sell-bg); border-color: var(--sell); }
+.sc-sell .sc-tile-value { color: #f87171; }
+.sc-flat { background: var(--sideways-bg); border-color: var(--sideways); }
+.sc-flat .sc-tile-value { color: #facc15; }
+.sc-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--panel-3); }
+.sc-bar-buy { background: var(--buy); }
+.sc-bar-flat { background: rgba(234, 179, 8, 0.55); }
+.sc-bar-sell { background: var(--sell); }
+.sc-verdict { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sc-chart-wrap { height: 380px; }
+table.bt-table th.sc-group { text-align: center; border-bottom: 1px solid var(--border); cursor: default; }
+table.sc-indicators td { white-space: nowrap; }
+
+/* ------------------------------------------------------------------ recon */
+
+.bt-recon-panel .panel-head { flex-direction: column; align-items: flex-start; gap: 4px; }
+.bt-recon { padding: 12px; }
+.recon-forecast { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.recon-bar { border-left: 3px solid #a78bfa; }
+.recon-bar #recon-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+
 /* ------------------------------------------------------------------ backtest */
 
 .bt-status { padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
@@ -397,6 +428,8 @@ table.bt-table tr.bt-unranked td { color: var(--faint); }
 @media (max-width: 860px) {
   .columns, .bt-columns { grid-template-columns: 1fr; }
   .replay-field select { max-width: 160px; }
+  .sc-tile-value { font-size: 24px; }
+  .sc-chart-wrap { height: 300px; }
   .review-split { grid-template-columns: 1fr; }
   .chart-wrap { height: 320px; }
   .run-summary, .stream-status { margin-left: 0; }

@@ -4,7 +4,7 @@ Client -> server messages (JSON)::
 
     {"action": "subscribe_prices", "instrument": "EUR_USD"}
     {"action": "unsubscribe_prices"}
-    {"action": "run_analysis", "instrument": "EUR_USD", "selections": {"5m": ["ema_crossover"]}}
+    {"action": "run_analysis", "instrument": "EUR_USD", "selections": {"5m": ["supertrend"]}}
     {"action": "auto_refresh", "enabled": true, "instrument": "...", "selections": {...}}
     {"action": "ping"}
 

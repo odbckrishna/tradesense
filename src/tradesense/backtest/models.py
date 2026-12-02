@@ -70,6 +70,90 @@ class SkippedStrategy(BaseModel):
     reason: str
 
 
+class ConfluenceBucket(BaseModel):
+    """What followed candles whose strategy confluence fell in one band."""
+
+    label: str
+    low: float  # net = (BUY votes - SELL votes) / voting strategies, -1 to +1
+    high: float
+    candles: int = 0
+    up_rate: float | None = None  # price higher by more than the spread `horizon` later
+    down_rate: float | None = None
+    hit_rate: float | None = None  # moved the way the majority voted (beyond the spread)
+    avg_move_pips: float | None = None
+
+
+class ComboScore(BaseModel):
+    """Strategies that signal only when all of them agree on BUY or SELL."""
+
+    strategies: list[str]
+    display_names: list[str]
+    stats: HitStats = Field(default_factory=HitStats)
+    train: HitStats | None = None
+    validation: HitStats | None = None
+    active_now: Literal["BUY", "SELL"] | None = None  # all agree on the latest candle
+
+
+class ForecastPoint(BaseModel):
+    time: int  # epoch seconds; the first point is the latest completed candle
+    p10: float
+    p25: float
+    p50: float
+    p75: float
+    p90: float
+
+
+class ReconForecast(BaseModel):
+    """The next ``horizon_minutes`` projected from the most similar past moments: the
+    candles whose strategy votes looked most like the latest candle's."""
+
+    as_of: int  # latest completed candle (epoch seconds)
+    close: float
+    horizon_minutes: int
+    horizon_candles: int
+    analogs: int
+    similarity: float | None = None  # mean cosine similarity of their vote patterns
+    up_probability: float | None = None
+    down_probability: float | None = None
+    median_move_pips: float | None = None
+    p10_move_pips: float | None = None
+    p90_move_pips: float | None = None
+    points: list[ForecastPoint] = Field(default_factory=list)
+
+
+class ConfluencePoint(BaseModel):
+    time: int
+    buys: int
+    sells: int
+    active: int
+    net: float | None = None
+
+
+class ConfluenceNow(BaseModel):
+    buys: int = 0
+    sells: int = 0
+    active: int = 0
+    net: float | None = None
+    buying: list[str] = Field(default_factory=list)  # display names
+    selling: list[str] = Field(default_factory=list)
+
+
+class TimeframeRecon(BaseModel):
+    """A meta-indicator on top of every replayable strategy: how many vote BUY vs SELL,
+    which agreeing combinations called the next ``horizon_minutes`` best, and a forecast."""
+
+    horizon_minutes: int
+    horizon_candles: int
+    strategies: int  # strategies in the vote
+    now: ConfluenceNow = Field(default_factory=ConfluenceNow)
+    buckets: list[ConfluenceBucket] = Field(default_factory=list)
+    confluence_stats: HitStats = Field(default_factory=HitStats)  # follow the majority
+    combos: list[ComboScore] = Field(default_factory=list)
+    forecast: ReconForecast | None = None
+    series: list[ConfluencePoint] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
 class TimeframeBacktest(BaseModel):
     timeframe: str
     candles: int = 0  # candles in the scored period
@@ -81,6 +165,7 @@ class TimeframeBacktest(BaseModel):
     strategies: list[StrategyScore] = Field(default_factory=list)
     candidates: list[StrategyScore] = Field(default_factory=list)
     skipped: list[SkippedStrategy] = Field(default_factory=list)
+    recon: TimeframeRecon | None = None
     notes: list[str] = Field(default_factory=list)
     error: str | None = None
 

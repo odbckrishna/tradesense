@@ -195,11 +195,11 @@ ones `llm.yml` doesn't name.
 ### `config/strategies.yml`
 
 ```yaml
-ema_crossover:
-  params: { fast: 9, slow: 21 }
+supertrend:
+  params: { period: 10, multiplier: 3.0 }
   overrides:
-    "15m": { fast: 50, slow: 200 }   # resolution: timeframe override -> params -> class defaults
-rsi_ema_combo:                        # YAML rules use "<indicator_id>.<param>" keys
+    "15m": { multiplier: 2.5 }       # resolution: timeframe override -> params -> class defaults
+my_rule:                              # YAML rules use "<indicator_id>.<param>" keys
   params: { rsi.period: 10 }
 ```
 
@@ -216,9 +216,16 @@ Unknown parameter names are logged and ignored; values are coerced to the defaul
 | 📄 | document | uploaded `.md .txt .pdf .docx` | approved strategy card + document text |
 | 🖼 | image | uploaded `.png .jpg .webp` | approved card + reference image vs. live chart |
 
-Built-ins: EMA Crossover, RSI Extremes, Bollinger Squeeze Breakout, VWAP Bounce, MACD
-Momentum, Supertrend, Stochastic Crossover, RSI Divergence, ADX Trend Strength, Ichimoku
-Cloud, Pivot Points S/R, ATR Volatility Breakout.
+Built-ins (the pool was trimmed to the three that backtested best on EUR_USD):
+
+| Strategy | Type | Signal |
+|---|---|---|
+| RSI Extremes (`rsi_extremes`) | mean reversion | RSI leaving oversold → BUY, leaving overbought → SELL |
+| ATR Volatility Breakout (`atr_breakout`) | volatility | a close beyond the prior 20-candle high / low on a candle at least 1 ATR wide (within 3 candles) |
+| Supertrend (`supertrend`) | trend | direction of the Supertrend line (10, 3.0) |
+
+`config/rules/` ships empty. Add your own rules (below) or save new ones from the
+Backtest.
 
 Strategies are timeframe-agnostic: the timeframe is only context for the prompt and for
 parameter overrides. The same strategy can run on several timeframes at once.
@@ -396,6 +403,62 @@ called BUY / SELL right lately.
 **Use best picks on dashboard** selects the top 3 ranked strategies per timeframe.
 A couple of days is a small sample, so treat the results as "what fits right now", not as
 evidence of an edge. Settings are under `backtest:` in `config/app.yml`.
+
+### Recon results: strategy confluence
+
+Under the Backtest columns, **Recon results** treats the whole strategy pool as one new
+indicator. It reuses the backtest's per-candle signals of every built-in and rule strategy
+(document / image strategies have no mechanical vote), so it adds no extra replay time.
+
+* **Confluence now:** how many strategies vote BUY, SELL and SIDEWAYS on the latest candle.
+  `net` = (BUY − SELL) / voting strategies, from −100% to +100%. Hovering the line lists
+  the voters.
+* **Confluence vs the next 15 min** (`backtest.recon_minutes`): every candle of the
+  period is put in a band (Strong SELL … Neutral … Strong BUY). For each band, the table
+  shows how often price was higher or lower by more than the spread 15 minutes later, how
+  often the majority was right, and the average move.
+* **Best agreeing combinations:** pairs and triples that signal only when all members
+  agree. They're shortlisted on day 1 and ranked on day 2, as the rule templates are.
+  **Now** shows the ones agreeing on the latest candle.
+* **Forecast:** the latest candle's vote pattern (who says BUY / SELL / SIDEWAYS) is
+  compared with every past candle. The 40 most similar moments (`recon_analogs`) give the
+  10 / 25 / 50 / 75 / 90% paths of where price went over the next 15 minutes, and the
+  chance it rose or fell past the spread.
+
+**Show on chart** draws the forecast on the Dashboard chart as purple lines from the latest
+close, 15 minutes ahead, and swaps the volume bars for the confluence band (green = more
+BUY votes, red = more SELL). **Hide recon** removes it. The forecast is as of the backtest,
+so run it again for a fresh one. Two days of history is a small sample: the lines describe
+what followed similar moments, not a promise.
+
+### Scorecard: next 15 minutes
+
+The **Scorecard** tab answers "BUY or SELL for the next 15 minutes, and how likely?" from
+every built-in and rule indicator on 1m, 5m and 15m.
+
+* **Odds:** three tiles show BUY / SIDEWAYS / SELL.
+  * BUY = price was higher by more than the spread 15 minutes later.
+  * SELL = lower by more than the spread.
+  * SIDEWAYS = stayed inside it.
+  * The *lean* is called only when BUY and SELL differ by 5 points or more ("strong" at
+    15).
+* **Per timeframe**, two estimates are averaged:
+  * **Pattern match:** the past candles whose votes from *all* indicators looked most like
+    the live votes, and what followed them (as in Recon).
+  * **Indicator average:** for each indicator, what followed its current vote. For
+    example: "after Supertrend said BUY on 5m, price rose past the spread 38% of the
+    time and fell 29%".
+
+  The overall odds average the three timeframes.
+* **Indicator scorecard:** every indicator's vote on each timeframe with those odds, in
+  green when its vote has had an edge and red when it hasn't.
+* **New chart:** its own 1m / 5m / 15m switch. It shows the last 150 candles, the purple
+  forecast fan (10–90%) and long horizontal lines labelled on the price axis: **Now**,
+  **Expected**, **Upside 90%** and **Downside 10%**, 15 minutes ahead.
+
+The live votes are read fresh each time (about a second). The history behind the odds is
+the last backtest's replay, kept in memory for `scorecard_history_hours` (6). If there is
+none, the scorecard replays it once, which takes about a minute.
 
 ### Strategy replay on the chart
 

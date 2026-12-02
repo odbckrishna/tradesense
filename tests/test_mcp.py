@@ -46,9 +46,9 @@ async def test_mcp_tools(tmp_path: Path) -> None:
                     "approve_reference_strategy",
                     "llm_status",
                 }
-                strategies = await call(client, "list_strategies", {"category": "momentum"})
-                assert {s["category"] for s in strategies} == {"momentum"}
-                assert (await call(client, "reload_strategies"))["builtin"] == 12
+                strategies = await call(client, "list_strategies", {"category": "trend"})
+                assert {s["category"] for s in strategies} == {"trend"}
+                assert (await call(client, "reload_strategies"))["builtin"] == 3
 
                 candles = await call(
                     client, "get_candles", {"instrument": "eurusd", "timeframe": "1m", "count": 30}
@@ -63,7 +63,7 @@ async def test_mcp_tools(tmp_path: Path) -> None:
                     "run_analysis",
                     {
                         "instrument": "EUR_USD",
-                        "selections": {"5m": ["ema_crossover"]},
+                        "selections": {"5m": ["supertrend"]},
                     },
                 )
                 decision = analysis["timeframes"]["5m"]["strategies"][0]["decision"]

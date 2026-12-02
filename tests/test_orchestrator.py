@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from tests.fakes import VALID_JSON, ScriptedProvider, make_router
-from tests.helpers import REPO_ROOT, make_candles
+from tests.helpers import REPO_ROOT, RULE_FIXTURE, make_candles
 from tradesense.config import LLMSettings, TimeframeConfig
 from tradesense.data.oanda_client import InstrumentNotFoundError, OandaServerError
 from tradesense.engine import auto_refresh
@@ -114,7 +114,7 @@ def build(
     )
     router = make_router([text], roles={"text": ["llm"], "vision": ["llm"]}, settings=settings)
     registry = StrategyRegistry(
-        rules_dir=REPO_ROOT / "config" / "rules",
+        rules_dir=RULE_FIXTURE.parent,
         strategies_config_path=REPO_ROOT / "config" / "strategies.yml",
         reference_loader=lambda: (list(extra or []), []),
     )
@@ -129,9 +129,9 @@ def build(
 
 
 SELECTIONS = {
-    "1m": ["ema_crossover", "rsi_extremes"],
-    "5m": ["ema_crossover", "macd_momentum", "rsi_ema_combo"],
-    "15m": ["ichimoku", "rsi_ema_combo"],
+    "1m": ["supertrend", "rsi_extremes"],
+    "5m": ["supertrend", "atr_breakout", "rsi_ema_combo"],
+    "15m": ["atr_breakout", "rsi_ema_combo"],
 }
 
 
@@ -166,8 +166,8 @@ async def test_all_pairs_run_in_parallel_and_stream() -> None:
 
     tf5 = result.timeframes["5m"]
     assert [s.strategy for s in tf5.strategies] == [
-        "ema_crossover",
-        "macd_momentum",
+        "supertrend",
+        "atr_breakout",
         "rsi_ema_combo",
     ]
     assert all(s.status == "ok" for s in tf5.strategies)
@@ -177,17 +177,17 @@ async def test_all_pairs_run_in_parallel_and_stream() -> None:
     assert result.usage.decisions == 7
     assert result.usage.total_tokens == 7 * 150
     assert result.usage.total_cost_usd == pytest.approx(7 * 200 / 1e6)
-    assert tf5.strategies[0].params == {"fast": 9, "slow": 21, "lookback": 20}
+    assert tf5.strategies[0].params == {"period": 10, "multiplier": 3.0}
     assert result.timeframes["15m"].strategies[0].decision is not None
 
 
 async def test_errors_are_isolated_per_slot() -> None:
     orchestrator, _ = build(FakeSource(frames()), extra=[BrokenStrategy()])
     result = await orchestrator.run_analysis(
-        "EUR_USD", {"5m": ["ema_crossover", "broken_strategy", "does_not_exist", "supertrend"]}
+        "EUR_USD", {"5m": ["rsi_extremes", "broken_strategy", "does_not_exist", "supertrend"]}
     )
     by_name = {s.strategy: s for s in result.timeframes["5m"].strategies}
-    assert by_name["ema_crossover"].status == "ok"
+    assert by_name["rsi_extremes"].status == "ok"
     assert by_name["supertrend"].status == "ok"
     assert by_name["broken_strategy"].status == "error"
     assert "kaboom" in (by_name["broken_strategy"].message or "")
@@ -208,7 +208,7 @@ async def test_failed_timeframe_only_affects_its_column() -> None:
 
 async def test_unknown_timeframe_is_an_error_entry() -> None:
     orchestrator, _ = build(FakeSource(frames()))
-    result = await orchestrator.run_analysis("EUR_USD", {"2h": ["ema_crossover"], "5m": []})
+    result = await orchestrator.run_analysis("EUR_USD", {"2h": ["supertrend"], "5m": []})
     assert "Unknown timeframe" in (result.timeframes["2h"].error or "")
     assert result.timeframes["5m"].strategies == []
 
@@ -216,12 +216,12 @@ async def test_unknown_timeframe_is_an_error_entry() -> None:
 async def test_insufficient_data_skips_the_llm() -> None:
     short = {tf: make_candles(25, tf) for tf in TIMEFRAMES}
     orchestrator, provider = build(FakeSource(short))
-    result = await orchestrator.run_analysis("EUR_USD", {"1m": ["ichimoku", "ema_crossover"]})
+    result = await orchestrator.run_analysis("EUR_USD", {"1m": ["atr_breakout", "supertrend"]})
     statuses = {s.strategy: s for s in result.timeframes["1m"].strategies}
-    assert statuses["ichimoku"].status == "insufficient_data"
-    assert statuses["ichimoku"].candles_required == 80
-    assert statuses["ichimoku"].candles_available == 25
-    assert "Needs at least 80" in (statuses["ichimoku"].message or "")
+    assert statuses["atr_breakout"].status == "insufficient_data"
+    assert statuses["atr_breakout"].candles_required == 45
+    assert statuses["atr_breakout"].candles_available == 25
+    assert "Needs at least 45" in (statuses["atr_breakout"].message or "")
     assert not provider.calls
     assert result.timeframes["1m"].consensus is None
 
@@ -229,7 +229,7 @@ async def test_insufficient_data_skips_the_llm() -> None:
 async def test_unknown_instrument_fails_the_run() -> None:
     orchestrator, _ = build(FakeSource(frames()))
     with pytest.raises(InstrumentNotFoundError):
-        await orchestrator.run_analysis("FOO_BAR", {"5m": ["ema_crossover"]})
+        await orchestrator.run_analysis("FOO_BAR", {"5m": ["supertrend"]})
 
 
 async def test_feature_pack_once_per_timeframe_and_live_chart(
@@ -264,13 +264,13 @@ async def test_broken_event_consumer_does_not_break_analysis() -> None:
     async def broken(event: dict[str, Any]) -> None:
         raise ConnectionError("websocket closed")
 
-    result = await orchestrator.run_analysis("EUR_USD", {"5m": ["ema_crossover"]}, on_event=broken)
+    result = await orchestrator.run_analysis("EUR_USD", {"5m": ["supertrend"]}, on_event=broken)
     assert result.timeframes["5m"].strategies[0].status == "ok"
 
 
 async def test_llm_failure_degrades_to_sideways_not_error() -> None:
     orchestrator, _ = build(FakeSource(frames()), script=["garbage"])
-    result = await orchestrator.run_analysis("EUR_USD", {"5m": ["ema_crossover"]})
+    result = await orchestrator.run_analysis("EUR_USD", {"5m": ["supertrend"]})
     item = result.timeframes["5m"].strategies[0]
     assert item.status == "ok"
     assert item.decision is not None
@@ -299,7 +299,7 @@ async def test_auto_refresh_reruns_each_timeframe(monkeypatch: pytest.MonkeyPatc
         events.append(event)
 
     refresher = AutoRefresher(orchestrator, TIMEFRAMES, collect)
-    refresher.start("EUR_USD", {"1m": ["ema_crossover"], "5m": ["supertrend"], "15m": []})
+    refresher.start("EUR_USD", {"1m": ["supertrend"], "5m": ["supertrend"], "15m": []})
     for _ in range(200):
         await asyncio.sleep(0.02)
         completed = [e for e in events if e["type"] == "analysis_complete"]

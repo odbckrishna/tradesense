@@ -74,6 +74,7 @@
     <button class="tab active" role="tab" data-tab="dashboard" aria-selected="true">Dashboard</button>
     <button class="tab" role="tab" data-tab="library" aria-selected="false">Strategy Library</button>
     <button class="tab" role="tab" data-tab="backtest" aria-selected="false">Backtest</button>
+    <button class="tab" role="tab" data-tab="scorecard" aria-selected="false">Scorecard</button>
   </nav>
 
   <main>
@@ -115,6 +116,12 @@
             </span>
             <button type="button" class="btn btn-small" id="replay-prev">◀ Prev entry</button>
             <button type="button" class="btn btn-small" id="replay-next">Next entry ▶</button>
+          </div>
+        </div>
+        <div class="replay-bar recon-bar" id="recon-bar" hidden aria-live="polite">
+          <div class="replay-summary" id="recon-summary"></div>
+          <div class="replay-tools">
+            <button type="button" class="btn btn-small" id="recon-hide">Hide recon</button>
           </div>
         </div>
         <div class="chart-wrap">
@@ -212,8 +219,68 @@
         </div>
       </section>
       <section class="bt-columns" id="bt-columns" aria-live="polite"></section>
+      <section class="panel bt-recon-panel" id="bt-recon-panel" hidden>
+        <div class="panel-head">
+          <h2>Recon results: strategy confluence</h2>
+          <span class="small muted">How many strategies vote BUY vs SELL on each candle, which agreeing
+            combinations called the next 15 minutes best, and where price went after moments like now.</span>
+        </div>
+        <div class="bt-columns bt-recon" id="bt-recon"></div>
+      </section>
       <p class="small muted">Hit rates over a couple of days are a small sample: they describe the recent past,
         not the future. Signals only, not financial advice.</p>
+    </section>
+
+    <section id="tab-scorecard" class="tab-panel" role="tabpanel" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <h2 id="sc-title">Scorecard · next 15 minutes</h2>
+          <span class="small muted" id="sc-asof"></span>
+          <button type="button" class="btn btn-primary btn-small" id="sc-run">
+            <span class="spinner" hidden></span><span class="label">Predict next 15 min</span>
+          </button>
+        </div>
+        <div class="sc-hero" id="sc-hero">
+          <p class="muted">Reads every indicator on 1m, 5m and 15m and compares the votes with the strategy
+            history: where did price go in the next 15 minutes after moments like this? About a second after
+            a backtest; otherwise it replays the history first (about a minute).</p>
+        </div>
+        <div class="bt-status">
+          <div class="bt-progress" id="sc-progress" hidden><div class="bt-progress-bar" id="sc-progress-bar"></div></div>
+          <p class="small muted" id="sc-progress-label" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div class="segmented" id="sc-tf" role="group" aria-label="Scorecard chart timeframe">
+            <button type="button" data-tf="1m" class="active">1m</button>
+            <button type="button" data-tf="5m">5m</button>
+            <button type="button" data-tf="15m">15m</button>
+          </div>
+          <span class="small muted">Purple fan: 10 / 25 / 50 / 75 / 90% of where price went after the most similar
+            moments. Long lines: now, expected, upside (90%) and downside (10%) 15 minutes ahead.</span>
+        </div>
+        <div class="chart-wrap sc-chart-wrap">
+          <div id="sc-chart" class="chart"></div>
+          <div id="sc-chart-message" class="chart-message">Run the scorecard to draw the forecast.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Per timeframe</h2></div>
+        <div class="table-wrap" id="sc-breakdown"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Indicator scorecard</h2>
+          <span class="small muted">Each indicator's vote now, and what followed that same vote in the history:
+            ↑ rose / ↓ fell past the spread within 15 minutes.</span>
+        </div>
+        <div class="table-wrap" id="sc-indicators"></div>
+      </section>
+      <p class="small muted">Odds from the recent past, not a promise. Signals only, not financial advice.</p>
     </section>
   </main>
 

@@ -15,7 +15,7 @@ import yaml
 
 from tests.apptools import build_services
 from tests.fakes import VALID_JSON, ScriptedProvider, make_router
-from tests.helpers import REPO_ROOT, make_candles
+from tests.helpers import RULE_FIXTURE, make_candles
 from tradesense.backtest.designer import parse_rule_designs
 from tradesense.backtest.engine import BacktestBusyError, Backtester, _replay_job, rule_file
 from tradesense.backtest.scoring import (
@@ -38,8 +38,8 @@ from tradesense.strategies.base import (
     StrategyFeatures,
     UnknownStrategyError,
 )
-from tradesense.strategies.builtin.ema_crossover import EmaCrossover
 from tradesense.strategies.builtin.rsi_extremes import RsiExtremes
+from tradesense.strategies.builtin.supertrend import Supertrend
 from tradesense.strategies.rule_engine import load_rule, load_rule_file
 
 PIP = 0.0001
@@ -85,7 +85,7 @@ def test_wilson_bound_prefers_large_samples() -> None:
 
 
 async def test_rule_signals_match_the_live_rule() -> None:
-    rule = load_rule_file(REPO_ROOT / "config" / "rules" / "rsi_ema_combo.yml")
+    rule = load_rule_file(RULE_FIXTURE)
     df = make_candles(260, "5m", seed=3)
     signals = rule_signals(rule, df, {})
     assert np.isnan(signals[: rule.required_candles({}) - 1]).all()
@@ -96,9 +96,9 @@ async def test_rule_signals_match_the_live_rule() -> None:
 
 async def test_builtin_replay_matches_live_compute() -> None:
     df = make_candles(220, "1m", seed=5)
-    strategy = EmaCrossover()
+    strategy = Supertrend()
     params = dict(strategy.default_params)
-    signals = replay_builtin("ema_crossover", params, df, window=120, start=100, timeframe="1m")
+    signals = replay_builtin("supertrend", params, df, window=120, start=100, timeframe="1m")
     assert np.isnan(signals[:100]).all()
     for i in range(100, len(df), 13):
         live = await strategy.compute(df.iloc[max(0, i + 1 - 120) : i + 1], params, "1m")
@@ -252,10 +252,10 @@ def make_backtester(settings: Settings, source: FakeSource) -> tuple[Backtester,
     jev = ScriptedProvider("jev", [VALID_JSON], capabilities=["decision"])
     writer = ScriptedProvider("writer", [LLM_RULES])
     router = make_router([jev, writer], roles={"text": ["jev", "writer"]})
-    rule = load_rule_file(REPO_ROOT / "config" / "rules" / "rsi_ema_combo.yml")
+    rule = load_rule_file(RULE_FIXTURE)
     backtester = Backtester(
         source=source,
-        registry=PoolStub(EmaCrossover(), RsiExtremes(), rule, DocumentStub()),  # type: ignore[arg-type]
+        registry=PoolStub(Supertrend(), RsiExtremes(), rule, DocumentStub()),  # type: ignore[arg-type]
         decisions=DecisionEngine(router),
         router=lambda: router,
         app=app,
@@ -281,7 +281,7 @@ async def test_backtester_end_to_end(settings: Settings) -> None:
     tf = result.timeframes["5m"]
     assert tf.candles == 288
     assert tf.horizon_bars == 6
-    assert {s.name for s in tf.strategies} == {"ema_crossover", "rsi_extremes", "rsi_ema_combo"}
+    assert {s.name for s in tf.strategies} == {"supertrend", "rsi_extremes", "rsi_ema_combo"}
     assert [s.name for s in tf.skipped] == ["doc_strategy"]
     ranked = [s for s in tf.strategies if s.ranked]
     assert tf.best == ranked[0].name
@@ -309,7 +309,18 @@ async def test_backtester_end_to_end(settings: Settings) -> None:
     assert kinds[0] == "backtest_started"
     assert kinds[-1] == "backtest_complete"
     stages = {e["stage"] for e in events if e["type"] == "backtest_progress"}
-    assert stages == {"candles", "replay", "templates", "llm_rules", "llm_check", "done"}
+    assert stages == {"candles", "replay", "templates", "recon", "llm_rules", "llm_check", "done"}
+
+    recon = tf.recon
+    assert recon is not None
+    assert recon.horizon_minutes == 15
+    assert recon.horizon_candles == 3  # 15 minutes of 5m candles
+    assert recon.strategies == 3  # the document strategy has no votes
+    assert len(recon.series) == 288 + 6  # the scored day plus the newest candles
+    assert recon.now.active == 3
+    assert recon.forecast is not None
+    assert len(recon.forecast.points) == 4  # the latest close plus 3 candles ahead
+    assert result.timeframes["15m"].recon.horizon_candles == 1
 
     name, text = rule_file(result, "5m", tf.candidates[0].name)
     assert name.startswith("bt_eur_usd_5m_")
@@ -439,7 +450,7 @@ def test_build_trace_marks_entries_and_outcomes() -> None:
 async def test_replay_strategy_matches_the_backtest(settings: Settings) -> None:
     source = FakeSource()
     backtester, jev = make_backtester(settings, source)
-    trace = await backtester.replay_strategy("eur_usd", "5m", "ema_crossover")
+    trace = await backtester.replay_strategy("eur_usd", "5m", "supertrend")
     assert trace.instrument == "EUR_USD"
     assert trace.origin == "builtin"
     assert trace.horizon_bars == 6
@@ -452,7 +463,7 @@ async def test_replay_strategy_matches_the_backtest(settings: Settings) -> None:
         assert i == 0 or trace.signals[i - 1] != trace.signals[i]
         assert (entry.hit is None) == (i >= 288)
     result = await backtester.run("eur_usd", llm_check=False, llm_rules=False)
-    scored = next(s for s in result.timeframes["5m"].strategies if s.name == "ema_crossover")
+    scored = next(s for s in result.timeframes["5m"].strategies if s.name == "supertrend")
     assert trace.stats == scored.stats  # same candles, same rules, same numbers
     assert jev.calls == []
 
@@ -466,7 +477,7 @@ async def test_replay_strategy_errors(settings: Settings) -> None:
     with pytest.raises(ValueError, match="LLM only"):
         await backtester.replay_strategy("EUR_USD", "5m", "doc_strategy")
     with pytest.raises(ValueError, match="Unknown timeframe"):
-        await backtester.replay_strategy("EUR_USD", "4h", "ema_crossover")
+        await backtester.replay_strategy("EUR_USD", "4h", "supertrend")
     with pytest.raises(UnknownStrategyError):
         await backtester.replay_strategy("EUR_USD", "5m", "nope")
 
@@ -487,7 +498,7 @@ async def test_hits_are_judged_against_historical_spreads(settings: Settings) ->
     result = await backtester.run("EUR_USD", llm_check=False, llm_rules=False)
     assert result.spread_pips == pytest.approx(0.8)  # median of the bid/ask candles
     assert not any("spread" in note.lower() for note in result.notes)
-    trace = await backtester.replay_strategy("EUR_USD", "5m", "ema_crossover")
+    trace = await backtester.replay_strategy("EUR_USD", "5m", "supertrend")
     assert trace.spread_pips == pytest.approx(0.8)
     judged = [e for e in trace.entries if e.hit is not None]
     assert judged

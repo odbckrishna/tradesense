@@ -1,7 +1,7 @@
 """YAML rule strategies.
 
 A rule file declares indicators and two boolean expressions (``buy`` / ``sell``);
-anything else is SIDEWAYS. Example (``config/rules/rsi_ema_combo.yml``)::
+anything else is SIDEWAYS. Example (save as ``config/rules/rsi_ema_combo.yml``)::
 
     name: rsi_ema_combo
     description: RSI pullback in direction of EMA trend

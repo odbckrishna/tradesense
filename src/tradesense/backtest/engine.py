@@ -40,6 +40,17 @@ from tradesense.backtest.models import (
     StrategyOrigin,
     StrategyScore,
     TimeframeBacktest,
+    TimeframeRecon,
+)
+from tradesense.backtest.recon import analog_forecast, build_recon, vote_outcomes
+from tradesense.backtest.scorecard import (
+    IndicatorView,
+    OutcomeOdds,
+    Scorecard,
+    ScorecardIndicator,
+    ScorecardTimeframe,
+    average_odds,
+    verdict,
 )
 from tradesense.backtest.scoring import (
     Threshold,
@@ -50,7 +61,7 @@ from tradesense.backtest.scoring import (
 )
 from tradesense.backtest.signals import SIGNAL_CODES, replay_builtin, rule_signals
 from tradesense.backtest.templates import template_candidates
-from tradesense.backtest.trace import StrategyTrace, build_trace
+from tradesense.backtest.trace import StrategyTrace, TraceCandle, build_trace
 from tradesense.config import AppConfig
 from tradesense.data.models import InstrumentInfo, PriceTick, completed
 from tradesense.indicators.technical import atr, ema
@@ -109,6 +120,21 @@ class _Frame:
     spreads: np.ndarray | None = None  # bid/ask spread per candle, when OANDA has it
 
 
+@dataclass
+class _History:
+    """A timeframe's replayed votes (candles x strategies), kept for the scorecard."""
+
+    pool_names: frozenset[str]  # the pool when it was built: a new strategy means rebuild
+    names: list[str]  # vote columns (strategies whose replay succeeded)
+    votes: np.ndarray
+    close: np.ndarray
+    times: pd.DatetimeIndex
+    threshold: Threshold
+    pip: float
+    start: int
+    built_at: float
+
+
 async def _noop(_: dict[str, Any]) -> None:
     return None
 
@@ -146,6 +172,7 @@ class Backtester:
         self.window = app.oanda.candle_count
         self.workers = _worker_count(self.config.max_workers)
         self.executor_factory = executor_factory or _default_executor(self.config.max_workers)
+        self._history: dict[tuple[str, str], _History] = {}
 
     # ------------------------------------------------------------------ run
 
@@ -202,7 +229,9 @@ class Backtester:
             results[tf].end = index[frame.end - 1].to_pydatetime()
 
         pool, skipped = self._pool()
-        signals = await self._replay_pool(pool, frames, progress)
+        # through the latest candle: recon needs today's votes, not just the scored ones
+        signals = await self._replay_pool(pool, frames, progress, through_last=True)
+        self._remember(resolved, pool, frames, signals, thresholds, pip)
         for tf, frame in frames.items():
             scores = []
             for strategy in pool:
@@ -223,6 +252,13 @@ class Backtester:
                 self._search, templates, frame, thresholds[tf], pip
             )
             await progress("templates", done, len(frames), f"Searched templates on {tf}")
+
+        await progress("recon", 0, len(frames), "Recon: strategy confluence")
+        for done, (tf, frame) in enumerate(frames.items(), start=1):
+            results[tf].recon = await asyncio.to_thread(
+                self._recon, pool, signals, frame, thresholds[tf], pip
+            )
+            await progress("recon", done, len(frames), f"Recon on {tf}")
 
         spend: list[float] = []  # filled as LLM answers arrive, so a timeout keeps it
         if llm_rules and frames:
@@ -479,6 +515,264 @@ class Backtester:
         finally:
             await asyncio.to_thread(executor.shutdown)
         return signals
+
+    # ------------------------------------------------------------------ scorecard
+
+    def _remember(
+        self,
+        instrument: str,
+        pool: Sequence[Strategy],
+        frames: dict[str, _Frame],
+        signals: dict[tuple[str, str], np.ndarray | BaseException],
+        thresholds: dict[str, Threshold],
+        pip: float,
+    ) -> None:
+        """Keep each timeframe's replayed votes: the scorecard's history."""
+        for tf, frame in frames.items():
+            voters = [
+                (s, sig) for s in pool if isinstance(sig := signals.get((tf, s.name)), np.ndarray)
+            ]
+            if not voters:
+                continue
+            self._history[(instrument, tf)] = _History(
+                pool_names=frozenset(s.name for s in pool),
+                names=[s.name for s, _ in voters],
+                votes=np.column_stack([sig for _, sig in voters]),
+                close=frame.candles["close"].to_numpy(dtype=float),
+                times=frame.candles.index,
+                threshold=thresholds[tf],
+                pip=pip,
+                start=frame.start,
+                built_at=time.time(),
+            )
+
+    def _history_ok(self, instrument: str, timeframe: str, pool: Sequence[Strategy]) -> bool:
+        history = self._history.get((instrument, timeframe))
+        return (
+            history is not None
+            and history.pool_names == frozenset(s.name for s in pool)
+            and time.time() - history.built_at < self.config.scorecard_history_hours * 3600
+        )
+
+    async def _live_votes(
+        self, instrument: str, timeframe: str, pool: Sequence[Strategy]
+    ) -> tuple[pd.DataFrame, dict[str, float]]:
+        """Every indicator's vote on the latest completed candle (as the live app sees)."""
+        frame = await self.source.get_candles(instrument, [timeframe], count=self.window + 2)
+        candles = completed(frame[timeframe])
+        context = StrategyContext(
+            instrument=instrument,
+            history_length=1,
+            prompt_candles=self.app.analysis.prompt_candles,
+            document_prompt_candles=self.app.analysis.document_prompt_candles,
+            chart_candles=self.app.analysis.chart_candles,
+        )
+
+        async def vote(strategy: Strategy) -> float:
+            try:
+                params = self.registry.params_for(strategy.name, timeframe)
+                features = await strategy.compute(candles, params, timeframe, context=context)
+            except Exception as exc:
+                logger.debug("Live vote of {} on {} failed: {}", strategy.name, timeframe, exc)
+                return float("nan")
+            if features.status != "ok" or features.pre_signal is None:
+                return float("nan")
+            return SIGNAL_CODES[features.pre_signal]
+
+        codes = await asyncio.gather(*(vote(s) for s in pool))
+        return candles, {s.name: code for s, code in zip(pool, codes, strict=True)}
+
+    async def scorecard(
+        self, instrument: str, *, on_event: EventCallback | None = None
+    ) -> Scorecard:
+        """Every indicator's vote now, what followed such votes in the strategy history
+        and the BUY / SELL / SIDEWAYS odds for the next ``recon_minutes``."""
+        started = time.perf_counter()
+        callback = on_event or _noop
+
+        async def progress(stage: str, done: int, total: int, message: str) -> None:
+            event = {"type": "scorecard_progress", "stage": stage, "done": done, "total": total}
+            try:
+                await callback({**event, "message": message})
+            except Exception:
+                logger.debug("Scorecard event delivery failed", exc_info=True)
+
+        resolved = await self.source.resolve_instrument(instrument)
+        pool, _ = self._pool()
+        notes: list[str] = []
+        stale = [tf for tf in self.app.timeframes if not self._history_ok(resolved, tf, pool)]
+        rebuilt = False
+        if stale:
+            await progress("history", 0, 1, "Replaying every strategy for the history")
+            frames, errors = await self._load(resolved, stale)
+            pip, pip_note = await self._pip_size(resolved, frames)
+            thresholds, _, spread_notes = await self._thresholds(resolved, frames)
+            notes.extend(n for n in (pip_note, *spread_notes) if n)
+            notes.extend(f"{tf}: {error}" for tf, error in errors.items())
+            if frames:  # timeframes without enough candles are reported, not replayed
+                signals = await self._replay_pool(pool, frames, progress, through_last=True)
+                self._remember(resolved, pool, frames, signals, thresholds, pip)
+                rebuilt = True
+
+        await progress("votes", 0, 1, "Reading every indicator on the live candles")
+        timeframes = list(self.app.timeframes)
+        live = await asyncio.gather(
+            *(self._live_votes(resolved, tf, pool) for tf in timeframes), return_exceptions=True
+        )
+        minutes = self.config.recon_minutes
+        cards: dict[str, ScorecardTimeframe] = {}
+        views: dict[str, dict[str, IndicatorView]] = {s.name: {} for s in pool}
+        for tf, outcome in zip(timeframes, live, strict=True):
+            history = self._history.get((resolved, tf))
+            card = ScorecardTimeframe(timeframe=tf)
+            cards[tf] = card
+            if isinstance(outcome, BaseException):
+                card.error = f"Could not read the live candles: {outcome}"
+                continue
+            if history is None:
+                card.error = "No strategy history for this timeframe."
+                continue
+            candles, votes_now = outcome
+            self._score_timeframe(card, history, candles, votes_now, views, minutes)
+
+        by_name = {s.name: s for s in pool}
+        result = Scorecard(
+            instrument=resolved,
+            generated_at=datetime.now(UTC),
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            horizon_minutes=minutes,
+            history_rebuilt=rebuilt,
+            overall=verdict([c.combined for c in cards.values()], minutes),
+            timeframes=cards,
+            indicators=[
+                ScorecardIndicator(
+                    name=name,
+                    display_name=by_name[name].display_name,
+                    category=by_name[name].category,
+                    origin="rule" if isinstance(by_name[name], RuleStrategy) else "builtin",
+                    timeframes=per_tf,
+                )
+                for name, per_tf in views.items()
+            ],
+            notes=notes,
+        )
+        await progress("done", 1, 1, "Scorecard ready")
+        return result
+
+    def _score_timeframe(
+        self,
+        card: ScorecardTimeframe,
+        history: _History,
+        candles: pd.DataFrame,
+        votes_now: dict[str, float],
+        views: dict[str, dict[str, IndicatorView]],
+        minutes: int,
+    ) -> None:
+        tf = card.timeframe
+        bar_seconds = self.app.timeframes[tf].granularity_seconds
+        horizon = max(1, round(minutes * 60 / bar_seconds))
+        now = np.array([votes_now.get(name, np.nan) for name in history.names])
+        n = len(history.close)
+        select = np.zeros(n, dtype=bool)
+        select[history.start : max(history.start, n - horizon)] = True
+        moves = forward_moves(history.close, horizon)
+        outcomes = vote_outcomes(history.votes, moves, history.threshold, select)
+
+        averaged: list[OutcomeOdds] = []
+        for k, name in enumerate(history.names):
+            code = now[k]
+            if np.isnan(code):
+                views[name][tf] = IndicatorView()
+                continue
+            up, down, count = outcomes[k][int(code)]
+            after = OutcomeOdds.of(up, down, count)
+            edge = None
+            if code != 0 and up is not None and down is not None:
+                edge = round((up - down) * code, 4)
+            vote: Literal["BUY", "SELL", "SIDEWAYS"] = (
+                "BUY" if code > 0 else "SELL" if code < 0 else "SIDEWAYS"
+            )
+            views[name][tf] = IndicatorView(vote=vote, after=after, edge=edge)
+            if count >= self.config.min_signals:
+                averaged.append(after)
+
+        card.as_of = int(candles.index[-1].timestamp())
+        card.close = float(candles["close"].iloc[-1])
+        card.horizon_candles = horizon
+        card.buys = int((now > 0).sum())
+        card.sells = int((now < 0).sum())
+        card.sideways = int((now == 0).sum())
+        card.voting = int((~np.isnan(now)).sum())
+        card.history_start = history.times[history.start].to_pydatetime()
+        card.history_end = history.times[-1].to_pydatetime()
+        card.history_candles = n - history.start
+        card.indicators = average_odds(averaged)
+        card.forecast = analog_forecast(
+            history.votes,
+            history.close,
+            now=now,
+            anchor_close=card.close,
+            anchor_time=card.as_of,
+            start=history.start,
+            horizon=horizon,
+            threshold=history.threshold,
+            pip=history.pip,
+            analogs=self.config.recon_analogs,
+            bar_seconds=bar_seconds,
+            horizon_minutes=minutes,
+        )
+        if card.forecast is not None:
+            f = card.forecast
+            card.pattern = OutcomeOdds.of(f.up_probability, f.down_probability, f.analogs)
+            card.similarity = f.similarity
+        card.combined = average_odds([card.pattern, card.indicators])
+        tail = candles.iloc[-150:]
+        card.candles = [
+            TraceCandle(
+                time=int(ts.timestamp()),
+                open=float(row.open),
+                high=float(row.high),
+                low=float(row.low),
+                close=float(row.close),
+                volume=float(row.volume),
+            )
+            for ts, row in zip(tail.index, tail.itertuples(index=False), strict=True)
+        ]
+
+    # ------------------------------------------------------------------ recon
+
+    def _recon(
+        self,
+        pool: Sequence[Strategy],
+        signals: dict[tuple[str, str], np.ndarray | BaseException],
+        frame: _Frame,
+        threshold: Threshold,
+        pip: float,
+    ) -> TimeframeRecon:
+        """Confluence of every pool strategy's replayed votes on this timeframe."""
+        voters: list[tuple[Strategy, np.ndarray]] = []
+        for strategy in pool:
+            sig = signals.get((frame.timeframe, strategy.name))
+            if isinstance(sig, np.ndarray):
+                voters.append((strategy, sig))
+        bar_seconds = self.app.timeframes[frame.timeframe].granularity_seconds
+        minutes = self.config.recon_minutes
+        return build_recon(
+            names=[s.name for s, _ in voters],
+            displays=[s.display_name for s, _ in voters],
+            signals=[sig for _, sig in voters],
+            candles=frame.candles,
+            start=frame.start,
+            horizon=max(1, round(minutes * 60 / bar_seconds)),
+            horizon_minutes=minutes,
+            threshold=threshold,
+            pip=pip,
+            bar_seconds=bar_seconds,
+            min_signals=self.config.min_signals,
+            analogs=self.config.recon_analogs,
+            combo_size=self.config.recon_combo_size,
+            top_combos=self.config.recon_top_combos,
+        )
 
     # ------------------------------------------------------------------ single replay
 

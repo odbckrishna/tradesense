@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+#: An example YAML rule for tests (the repo's own pool has no rule strategies).
+RULE_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "rules" / "rsi_ema_combo.yml"
 
 FREQ = {"1m": "1min", "5m": "5min", "15m": "15min"}
 GRANULARITY = {"1m": "M1", "5m": "M5", "15m": "M15"}

@@ -6,7 +6,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from tests.helpers import REPO_ROOT, make_candles, trending_candles
+from tests.helpers import RULE_FIXTURE, make_candles, trending_candles
 from tradesense.strategies.rule_engine import (
     RuleValidationError,
     SafeEvaluator,
@@ -40,7 +40,7 @@ def _rule(**overrides: Any) -> dict[str, Any]:
 
 
 def test_example_rule_file_loads() -> None:
-    strategy = load_rule_file(REPO_ROOT / "config" / "rules" / "rsi_ema_combo.yml")
+    strategy = load_rule_file(RULE_FIXTURE)
     assert strategy.name == "rsi_ema_combo"
     assert strategy.source == "rule"
     assert strategy.category == "momentum"
@@ -99,7 +99,7 @@ def test_malformed_rules_rejected(overrides: dict[str, Any], message: str) -> No
 
 def test_rules_dir_skips_invalid_files(tmp_path: Path) -> None:
     (tmp_path / "good.yml").write_text(
-        (REPO_ROOT / "config" / "rules" / "rsi_ema_combo.yml").read_text(encoding="utf-8"),
+        RULE_FIXTURE.read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (tmp_path / "bad.yml").write_text("name: bad\n", encoding="utf-8")

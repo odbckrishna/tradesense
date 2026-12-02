@@ -64,12 +64,12 @@ def test_run_analysis_over_websocket(client: TestClient) -> None:
             {
                 "action": "run_analysis",
                 "instrument": "EUR_USD",
-                "selections": {"5m": ["supertrend", "ema_crossover"]},
+                "selections": {"5m": ["supertrend", "rsi_extremes"]},
             }
         )
         events = receive_until(ws, "analysis_complete")
         results = [e for e in events if e["type"] == "strategy_result"]
-        assert {r["result"]["strategy"] for r in results} == {"supertrend", "ema_crossover"}
+        assert {r["result"]["strategy"] for r in results} == {"supertrend", "rsi_extremes"}
         assert events[-1]["result"]["timeframes"]["5m"]["consensus"]["signal"] == "BUY"
 
 
@@ -81,7 +81,7 @@ def test_auto_refresh_toggle(client: TestClient) -> None:
                 "action": "auto_refresh",
                 "enabled": True,
                 "instrument": "EUR_USD",
-                "selections": {"1m": ["supertrend"], "15m": ["ichimoku"]},
+                "selections": {"1m": ["supertrend"], "15m": ["atr_breakout"]},
             }
         )
         status = receive_until(ws, "auto_refresh_status")[-1]

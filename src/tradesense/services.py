@@ -21,6 +21,7 @@ from tradesense.backtest.engine import (
     rule_file,
 )
 from tradesense.backtest.models import BacktestResult
+from tradesense.backtest.scorecard import Scorecard
 from tradesense.backtest.trace import StrategyTrace
 from tradesense.config import LLMConfig, RoleName, Settings, load_llm_config, secret_values
 from tradesense.data.oanda_client import OandaClient
@@ -235,6 +236,16 @@ class Services:
             raise BacktestBusyError("A backtest or replay is running; try again when it finishes.")
         async with self.backtest_lock:
             return await self.backtester.replay_strategy(instrument, timeframe, name)
+
+    async def scorecard(
+        self, instrument: str, *, on_event: EventCallback | None = None
+    ) -> Scorecard:
+        """Next-15-minute odds from every indicator. Quick when a recent backtest left
+        its strategy history; otherwise it replays once (shares the backtest lock)."""
+        if self.backtest_lock.locked():
+            raise BacktestBusyError("A backtest or replay is running; try again when it finishes.")
+        async with self.backtest_lock:
+            return await self.backtester.scorecard(instrument, on_event=on_event)
 
     def save_backtest_candidate(self, run_id: str, timeframe: str, name: str) -> StrategyInfo:
         """Write a generated rule from the latest backtest to config/rules/ and load it."""

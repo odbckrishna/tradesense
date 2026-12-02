@@ -44,6 +44,12 @@ backtest:
   llm_rule_candidates: 3          # new rules the LLM proposes per timeframe
   llm_timeout_seconds: 180        # time budget per LLM stage (cloud models only)
   max_workers: 0                  # replay processes; 0 = CPU count - 1
+  # Recon: strategy confluence on top of the backtest (see README)
+  recon_minutes: 15               # forecast / scoring horizon (1m: 15, 5m: 3, 15m: 1 candle)
+  recon_analogs: 40               # most similar past vote patterns behind the forecast
+  recon_combo_size: 3             # agreeing pairs and triples
+  recon_top_combos: 8
+  scorecard_history_hours: 6       # scorecard reuses the replayed history this long
 
 server:
   host: 0.0.0.0

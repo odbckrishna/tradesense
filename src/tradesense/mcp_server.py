@@ -101,7 +101,7 @@ def create_mcp(get_services: Callable[[], Services]) -> FastMCP:
         instrument: Annotated[str, Field(description="OANDA instrument, e.g. EUR_USD")],
         selections: Annotated[
             dict[str, list[str]],
-            Field(description='Timeframe -> strategy names, e.g. {"5m": ["ema_crossover"]}'),
+            Field(description='Timeframe -> strategy names, e.g. {"5m": ["supertrend"]}'),
         ],
     ) -> dict[str, Any]:
         """Run the selected strategies on each timeframe in parallel and return decisions
